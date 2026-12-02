@@ -33,7 +33,6 @@ dependencies:
   home_widget: ^0.9.3
   shared_preferences: ^2.5.3
   # Opens external dialer, SMS, mail, and browser links from the Get help tab
-  # so the app never handles calls or messages itself.
   url_launcher: ^6.2.0
 
 dev_dependencies:
