@@ -1,195 +1,491 @@
 import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:webview_flutter/webview_flutter.dart';
 import 'package:http/http.dart' as http;
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
+
+import 'l10n/strings.dart';
+import 'network_cache.dart';
 import 'school_lunch.dart';
+import 'support.dart';
+import 'widgets/section_selector.dart';
+import 'widgets/status_views.dart';
+
 enum CalendarType { google, schoolLunch }
 
-class WebPageInfo {
-  final String title;
-  final String webPageURL;
-  final bool isApi; 
-  final CalendarType type; 
-  
-  const WebPageInfo(
-    this.title, 
-    this.webPageURL, {
-    this.isApi = false,
-    this.type = CalendarType.google, 
-  });
+/// Description of a top-level calendar tab. When [type] is
+/// [CalendarType.schoolLunch], [url] is ignored and the native lunch view is
+/// rendered.
+class CalendarTab {
+  const CalendarTab(this.titleKey, this.url,
+      {this.type = CalendarType.google});
+
+  /// Key in `strings.dart` so tab labels translate with the app language.
+  final String titleKey;
+  final String url;
+  final CalendarType type;
 }
 
-class WebPage extends StatefulWidget {
-  const WebPage({super.key, required this.webPage});
-  final WebPageInfo webPage;
-
-  @override
-  State<WebPage> createState() => _WebPageState();
-}
-
-class _WebPageState extends State<WebPage> {
-  late final WebViewController controller;
-  int loadingPercentage = 0;
-
-  @override
-  void initState() {
-    super.initState();
-    controller = WebViewController()
-      ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..setNavigationDelegate(
-        NavigationDelegate(
-          onPageStarted: (url) {
-            setState(() {
-              loadingPercentage = 0;
-            });
-          },
-          onProgress: (progress) {
-            setState(() {
-              loadingPercentage = progress;
-            });
-          },
-          onPageFinished: (url) {
-            setState(() {
-              loadingPercentage = 100;
-            });
-          },
-        ),
-      )
-      ..loadRequest(Uri.parse(widget.webPage.webPageURL));
-  }
-
-  @override
-  void didUpdateWidget(WebPage oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.webPage.webPageURL != widget.webPage.webPageURL) {
-      setState(() {
-        loadingPercentage = 0;
-      });
-      controller.loadRequest(Uri.parse(widget.webPage.webPageURL));
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Stack(
-      children: [
-        WebViewWidget(controller: controller),
-        if (loadingPercentage < 100)
-          Container(
-            color: Theme.of(context).scaffoldBackgroundColor,
-            child: const Center(child: CircularProgressIndicator()),
-          ),
-      ],
-    );
-  }
-}
-
+/// Displays upcoming events from one public Google Calendar.
+///
+/// The feed is the calendar's public iCalendar (`.ics`) address rather than the
+/// Calendar API, because the public address needs no API key. That removes the
+/// key from the APK, so there is no quota for anyone to exhaust and nothing to
+/// rotate.
+///
+/// This loads from local storage first so the calendar still opens right away
+/// when campus Wi-Fi is down, and pulling down (or tapping Retry) forces a
+/// fresh network fetch.
 class CalendarEventsView extends StatefulWidget {
-  final String apiUrl;
-  const CalendarEventsView({super.key, required this.apiUrl});
+  const CalendarEventsView({
+    super.key,
+    required this.feedUrl,
+  });
+
+  /// Public `.ics` address of the calendar.
+  final String feedUrl;
 
   @override
-  State<CalendarEventsView> createState() => _CalendarEventsViewState();
+  State<CalendarEventsView> createState() => CalendarEventsViewState();
 }
 
-class _CalendarEventsViewState extends State<CalendarEventsView> {
-  late Future<List<dynamic>> _eventsFuture;
-  final ItemScrollController itemScrollController = ItemScrollController();
+class CalendarEventsViewState extends State<CalendarEventsView> {
+  final ItemScrollController _scrollController = ItemScrollController();
+  static const Duration _cacheMaxAge = Duration(hours: 6);
+  static const Duration _requestTimeout = Duration(seconds: 15);
+
+  List<Map<String, dynamic>>? _events;
+  DateTime? _cachedAt;
+  bool _loading = false;
+  bool _showingSavedCopy = false;
+  /// Tracks whether the initial load failed with nothing cached, stored as a
+  /// bool so switching languages updates the error text automatically.
+  bool _error = false;
+
+  /// Whether the initial scroll-to-today still needs to happen.
+  bool _needsScrollToToday = true;
 
   @override
   void initState() {
     super.initState();
-    _eventsFuture = _fetchEvents();
-    
-    _eventsFuture.then((events) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _scrollToToday(events);
-      });
-    });
+    _load();
   }
 
-  void _scrollToToday(List<dynamic> events) {
-    final now = DateTime.now();
-    int targetIndex = events.indexWhere((e) {
-      DateTime displayDate = e['displayDate'];
-      return _isSameDay(displayDate, now) || displayDate.isAfter(now);
+  /// Loads events: disk cache first, then network unless the cache is fresh.
+  /// With [force], always goes to the network (pull-to-refresh / Retry).
+  Future<void> _load({bool force = false}) async {
+    if (_loading) return;
+    setState(() {
+      _loading = true;
+      _error = false;
     });
 
-    if (targetIndex != -1 && itemScrollController.isAttached) {
-      itemScrollController.jumpTo(index: targetIndex);
+    // Serve the cached response immediately, if present and parseable.
+    CachedResponse? cache;
+    try {
+      cache = await NetworkCache.instance.read(widget.feedUrl);
+      if (_events == null && cache != null) {
+        final cached = parseEvents(cache.body);
+        if (cached.isNotEmpty) {
+          _events = cached;
+          _cachedAt = cache.cachedAt;
+        }
+      }
+    } catch (error) {
+      // Corrupt cache entry: ignore it and go to the network.
+      debugPrint('Calendar cache unusable: $error');
+    }
+
+    // A fresh cache satisfies the load without touching the network, which
+    // keeps the feed from being hammered and saves the student's battery.
+    if (!force &&
+        cache != null &&
+        cache.isFreshWithin(_cacheMaxAge, DateTime.now()) &&
+        (_events?.isNotEmpty ?? false)) {
+      if (!mounted) return;
+      setState(() => _loading = false);
+      _scrollToTodayIfNeeded();
+      return;
+    }
+
+    try {
+      final body = await _fetchEventsBody();
+      final events = parseEvents(body);
+      await NetworkCache.instance.write(widget.feedUrl, body);
+      if (!mounted) return;
+      setState(() {
+        _events = events;
+        _cachedAt = DateTime.now();
+        _loading = false;
+        _showingSavedCopy = false;
+      });
+      _scrollToTodayIfNeeded();
+    } catch (error) {
+      debugPrint('Calendar fetch failed: $error');
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        if (_events != null && _events!.isNotEmpty) {
+          // Offline: keep showing the last known events.
+          _showingSavedCopy = true;
+        } else {
+          _error = true;
+        }
+      });
     }
   }
 
-  Future<List<dynamic>> _fetchEvents() async {
-    final twoDaysAgo = DateTime.now().subtract(const Duration(days: 1));
-    final dateToGet = Uri.encodeComponent(twoDaysAgo.toUtc().toIso8601String());
-    final String url = '${widget.apiUrl}&timeMin=$dateToGet&singleEvents=True&orderBy=startTime&maxResults=100';
+  void _scrollToTodayIfNeeded() {
+    if (!_needsScrollToToday) return;
+    final events = _events;
+    if (events == null || events.isEmpty) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_needsScrollToToday) return;
+      final now = DateTime.now();
+      final targetIndex = events.indexWhere((e) {
+        final displayDate = e['displayDate'] as DateTime;
+        return _isSameDay(displayDate, now) || displayDate.isAfter(now);
+      });
+      if (targetIndex != -1 && _scrollController.isAttached) {
+        _scrollController.jumpTo(index: targetIndex);
+        _needsScrollToToday = false;
+      }
+    });
+  }
 
-    final response = await http.get(Uri.parse(url));
+  Future<String> _fetchEventsBody() async {
+    final response = await http
+        .get(Uri.parse(widget.feedUrl))
+        .timeout(_requestTimeout);
+    if (response.statusCode != 200) {
+      throw Exception('Failed to load events (HTTP ${response.statusCode})');
+    }
+    return utf8.decode(response.bodyBytes, allowMalformed: true);
+  }
 
-    if (response.statusCode == 200) {
-      final data = json.decode(response.body);
-      List<dynamic> items = data['items'] ?? [];
-      List<dynamic> expandedItems = [];
+  /// Parses an iCalendar (`.ics`) feed into the flat, sorted list the list
+  /// view renders, with multi-day events expanded to one entry per day.
+  ///
+  /// Each entry keeps the shape the UI already used for the Calendar API:
+  /// `summary`, `description`, `location`, and `start` with either a `date` or
+  /// a `dateTime`, plus `displayDate` for the day the row belongs to.
+  ///
+  /// Two feed styles have to work here. Google publishes UTC timestamps
+  /// (`DTSTART:20260313T223000Z`) or plain dates. The district's Edlio feeds
+  /// publish local wall-clock times with a zone name
+  /// (`DTSTART;TZID=US/Pacific:20261007T193000`), sometimes with `DURATION`
+  /// instead of `DTEND`, and often repeat one event with `RDATE`. Both get read
+  /// into the same shape.
+  ///
+  /// Pass [now] to make the date filter deterministic in tests.
+  ///
+  /// Public and static so it can be unit-tested against saved feeds.
+  @visibleForTesting
+  static List<Map<String, dynamic>> parseEvents(String body,
+      {DateTime? now}) {
+    final lines = _unfoldLines(body);
+    final expanded = <Map<String, dynamic>>[];
 
-      for (var event in items) {
-        DateTime start = _parseEventDate(event['start']);
-        DateTime end = _parseEventDate(event['end']);
-        DateTime inclusiveEnd = end.isAtSameMomentAs(start) 
-            ? end 
-            : end.subtract(const Duration(milliseconds: 1));
+    for (final event in _vevents(lines)) {
+      final summary = event.values['SUMMARY'];
+      if (summary == null || summary.trim().isEmpty) continue;
 
-        DateTime current = DateTime(start.year, start.month, start.day);
-        DateTime last = DateTime(inclusiveEnd.year, inclusiveEnd.month, inclusiveEnd.day);
+      final startProperty = event.dates['DTSTART'];
+      if (startProperty == null) continue;
+      final start = _parseIcsDate(startProperty);
+      if (start == null) continue;
 
-        while (current.isBefore(last) || current.isAtSameMomentAs(last)) {
-          final clone = Map<String, dynamic>.from(event);
-          clone['displayDate'] = current; 
-          expandedItems.add(clone);
+      final allDay = !start.hasTime;
+      final end = _parseIcsDate(event.dates['DTEND']) ??
+          _endFromDuration(start, event.values['DURATION']) ??
+          (allDay
+              ? _IcsDate(start.value.add(const Duration(days: 1)), false)
+              : start);
+
+      // All-day end dates are exclusive, and a timed event's end is the
+      // moment it stops, so both get backed off a moment before the days are
+      // enumerated.
+      final lastMoment = end.value.isAfter(start.value)
+          ? end.value.subtract(const Duration(seconds: 1))
+          : start.value;
+
+      // A repeating event lists the extra days explicitly.
+      final starts = <_IcsDate>[
+        start,
+        for (final raw in event.multiDates['RDATE'] ?? const <String>[])
+          if (_parseIcsDate(raw) case final _IcsDate date) date,
+      ];
+
+      for (final occurrence in starts) {
+        final span = occurrence == start
+            ? (lastMoment.difference(start.value))
+            : (end.value.difference(start.value));
+        final occurrenceLast = occurrence.value.add(span);
+
+        var current = _dayOnly(occurrence.value);
+        final last = _dayOnly(occurrenceLast);
+        while (!current.isAfter(last)) {
+          expanded.add(<String, dynamic>{
+            'summary': summary,
+            if (event.values['DESCRIPTION'] != null)
+              'description': event.values['DESCRIPTION'],
+            if (event.values['LOCATION'] != null)
+              'location': event.values['LOCATION'],
+            'start': allDay
+                ? <String, dynamic>{'date': _isoDate(occurrence.value)}
+                : <String, dynamic>{
+                    'dateTime': occurrence.value.toIso8601String(),
+                  },
+            'displayDate': current,
+          });
           current = current.add(const Duration(days: 1));
         }
       }
+    }
 
-      expandedItems.sort((a, b) => (a['displayDate'] as DateTime).compareTo(b['displayDate'] as DateTime));
-      return expandedItems;
-    } else {
-      throw Exception('Failed to load events');
+    expanded.sort((a, b) =>
+        (a['displayDate'] as DateTime).compareTo(b['displayDate'] as DateTime));
+    return _visibleEvents(expanded, now);
+  }
+
+  /// Keeps yesterday onward, since a public feed carries every year of history
+  /// and the list only needs what is current.
+  ///
+  /// Comparing whole days matters: the athletics feed runs on Pacific time, so
+  /// its first event of a day lands on the previous day in UTC, and a raw
+  /// moment comparison would hide it for anyone reading the app in UTC.
+  static List<Map<String, dynamic>> _visibleEvents(
+      List<Map<String, dynamic>> all, [DateTime? now]) {
+    final today = now ?? DateTime.now();
+    final cutoff = DateTime(today.year, today.month, today.day)
+        .subtract(const Duration(days: 1));
+    return all
+        .where((e) => !_dayOnly(e['displayDate'] as DateTime).isBefore(cutoff))
+        .take(100)
+        .toList(growable: false);
+  }
+
+  /// Strips the time from [date] so two moments can be compared by day.
+  static DateTime _dayOnly(DateTime date) =>
+      DateTime(date.year, date.month, date.day);
+
+  /// Turns `PT1H30M`, `P1D`, or `P2W` into the matching span.
+  static _IcsDate? _endFromDuration(_IcsDate start, String? raw) {
+    if (raw == null) return null;
+    final match = RegExp(
+            r'^P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$')
+        .firstMatch(raw.trim().toUpperCase());
+    if (match == null) return null;
+
+    int part(int index) => int.tryParse(match.group(index) ?? '') ?? 0;
+
+    final span = Duration(
+      days: part(1) * 7 + part(2),
+      hours: part(3),
+      minutes: part(4),
+      seconds: part(5),
+    );
+    if (span == Duration.zero) return null;
+    return _IcsDate(start.value.add(span), start.hasTime);
+  }
+
+  /// Splits the feed into one parsed `VEVENT` at a time.
+  ///
+  /// Handles line folding (a long line continues on the next line, which
+  /// starts with a space) and unescapes the `\,`, `\;`, and `\n` sequences
+  /// written into text values.
+  static Iterable<_IcsEvent> _vevents(List<String> lines) sync* {
+    _IcsEvent? event;
+    for (final line in lines) {
+      if (line == 'BEGIN:VEVENT') {
+        event = _IcsEvent();
+        continue;
+      }
+      if (line == 'END:VEVENT') {
+        if (event != null) yield event;
+        event = null;
+        continue;
+      }
+      if (event == null) continue;
+
+      final colon = line.indexOf(':');
+      if (colon <= 0) continue;
+
+      // `DTSTART;TZID=US/Pacific:20261007T193000` — keep the parameters so
+      // the zone and the value type survive.
+      final header = line.substring(0, colon);
+      final value = _unescapeIcs(line.substring(colon + 1).trim());
+      final name = header.split(';').first.toUpperCase();
+
+      switch (name) {
+        case 'DTSTART':
+        case 'DTEND':
+          // Keep the whole line so `_parseIcsDate` can read the value type
+          // and any `TZID` alongside the value.
+          event.dates[name] = line;
+        case 'RDATE':
+        case 'EXDATE':
+          event.multiDates[name] = [
+            ...?event.multiDates[name],
+            ...value.split(',').map((v) => v.trim()).where((v) => v.isNotEmpty),
+          ];
+        default:
+          event.values[name] = value;
+      }
     }
   }
 
-  DateTime _parseEventDate(Map<String, dynamic>? dateMap) {
-    if (dateMap == null) return DateTime.now();
-    if (dateMap['dateTime'] != null) return DateTime.parse(dateMap['dateTime']).toLocal();
-    if (dateMap['date'] != null) return DateTime.parse(dateMap['date']);
-    return DateTime.now();
+  static List<String> _unfoldLines(String body) {
+    final lines = <String>[];
+    for (final raw in body.split('\n')) {
+      final line = raw.endsWith('\r') ? raw.substring(0, raw.length - 1) : raw;
+      if (line.startsWith(' ') && lines.isNotEmpty) {
+        lines[lines.length - 1] += line.substring(1);
+      } else {
+        lines.add(line);
+      }
+    }
+    return lines;
   }
 
-  bool _isSameDay(DateTime d1, DateTime d2) {
-    return d1.year == d2.year && d1.month == d2.month && d1.day == d2.day;
+  static String _unescapeIcs(String value) => value
+      .replaceAll('\\n', '\n')
+      .replaceAll('\\N', '\n')
+      .replaceAll('\\,', ',')
+      .replaceAll('\\;', ';')
+      .replaceAll('\\\\', '\\');
+
+  static String _isoDate(DateTime date) =>
+      '${date.year.toString().padLeft(4, '0')}-'
+      '${date.month.toString().padLeft(2, '0')}-'
+      '${date.day.toString().padLeft(2, '0')}';
+
+  /// Reads one `DTSTART`/`DTEND` property, keeping its `TZID` and value type.
+  ///
+  /// Accepts `20260928` (all day), `20260928T153000Z` (UTC), and
+  /// `20260928T153000` (already local, possibly with a `TZID`).
+  static _IcsDate? _parseIcsDate(String? property) {
+    if (property == null) return null;
+    // `RDATE` hands us bare values, while `DTSTART` arrives as the whole line
+    // (`DTSTART;TZID=US/Pacific:20261007T193000`), so the parameters are only
+    // there when a colon splits them off.
+    final split = property.lastIndexOf(':');
+    final parameters =
+        split > 0 ? property.substring(0, split).toUpperCase() : '';
+    final raw = (split > 0 ? property.substring(split + 1) : property).trim();
+    final tzid = RegExp(r'TZID=([^;:]+)').firstMatch(parameters)?.group(1);
+
+    final match = RegExp(r'^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?$')
+        .firstMatch(raw);
+    if (match == null) return null;
+
+    final year = int.parse(match.group(1)!);
+    final month = int.parse(match.group(2)!);
+    final day = int.parse(match.group(3)!);
+    if (match.group(4) == null) {
+      return _IcsDate(DateTime(year, month, day), false);
+    }
+
+    final wallClock = DateTime(
+      year,
+      month,
+      day,
+      int.parse(match.group(4)!),
+      int.parse(match.group(5)!),
+      int.parse(match.group(6)!),
+    );
+
+    if (match.group(7) != null) {
+      // UTC: convert to the phone's zone so times read the way the student
+      // sees a clock.
+      return _IcsDate(DateTime.utc(
+        wallClock.year,
+        wallClock.month,
+        wallClock.day,
+        wallClock.hour,
+        wallClock.minute,
+        wallClock.second,
+      ).toLocal(), true);
+    }
+
+    // A bare local time is already what the school means. When a zone is
+    // named and it is not this phone's zone, shift it using the same date's
+    // offset so the wall-clock time survives across time zones.
+    if (tzid != null && !_zoneIsLocal(tzid)) {
+      final offset = _utcOffsetForLocal(wallClock);
+      return _IcsDate(wallClock.subtract(offset), true);
+    }
+    return _IcsDate(wallClock, true);
   }
 
-  String _getDayName(DateTime date) {
+  /// The district publishes everything in Pacific time, which is where the
+  /// app is used, so a named zone only needs special handling when the phone
+  /// itself is somewhere else.
+  static bool _zoneIsLocal(String tzid) {
+    final upper = tzid.toUpperCase();
+    if (!upper.contains('PACIFIC') && !upper.contains('LOS_ANGELES')) {
+      return true; // Not a zone this app has an opinion about; trust the value.
+    }
     final now = DateTime.now();
-    if (_isSameDay(date, now)) return "Today";
-    if (_isSameDay(date, now.subtract(const Duration(days: 1)))) return "Yesterday";
-    if (_isSameDay(date, now.add(const Duration(days: 1)))) return "Tomorrow";
-    
-    List<String> weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
-    List<String> months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    return "${weekdays[date.weekday - 1]}, ${months[date.month - 1]} ${date.day}";
+    final localName = now.timeZoneName.toUpperCase();
+    return localName.contains('PST') || localName.contains('PDT');
   }
 
-  void _showEventDetails(BuildContext context, Map<String, dynamic> event, String timeStr) {
-    showModalBottomSheet(
+  /// Offset of this phone's zone at [local], used to keep a Pacific wall-clock
+  /// time meaning the same instant on a phone set to another zone.
+  static Duration _utcOffsetForLocal(DateTime local) =>
+      DateTime.utc(local.year, local.month, local.day, local.hour,
+              local.minute, local.second)
+          .difference(local.toUtc());
+
+  bool _isSameDay(DateTime a, DateTime b) =>
+      a.year == b.year && a.month == b.month && a.day == b.day;
+
+  String _dayLabel(DateTime date, AppStrings strings) {
+    final now = DateTime.now();
+    if (_isSameDay(date, now)) return strings['calendar.today'];
+    if (_isSameDay(date, now.subtract(const Duration(days: 1)))) {
+      return strings['calendar.yesterday'];
+    }
+    if (_isSameDay(date, now.add(const Duration(days: 1)))) {
+      return strings['calendar.tomorrow'];
+    }
+
+    // Weekday names come from `strings.dart` so we don't need extra locale
+    // date-format tables just for headers.
+    final weekdays = strings['calendar.weekdays'].split(',');
+    final name = weekdays[(date.weekday - 1).clamp(0, 6)];
+    return '$name, ${shortDateLabel(date)}';
+  }
+
+  String _formatTime(Map<String, dynamic> event, AppStrings strings) {
+    final raw = event['start']?['dateTime'];
+    if (raw == null) return strings['calendar.allDay'];
+    final dt = DateTime.parse(raw as String).toLocal();
+    final ampm =
+        dt.hour >= 12 ? strings['calendar.pm'] : strings['calendar.am'];
+    final hour = dt.hour == 0
+        ? 12
+        : dt.hour > 12
+            ? dt.hour - 12
+            : dt.hour;
+    return '$hour:${dt.minute.toString().padLeft(2, '0')} $ampm';
+  }
+
+  void _showEventDetails(
+      BuildContext context, Map<String, dynamic> event, String timeStr) {
+    final scheme = Theme.of(context).colorScheme;
+    final strings = AppStrings.of(context);
+    final description =
+        (event['description'] as String?) ?? strings['calendar.noDescription'];
+    showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
       builder: (context) {
-        final description = event['description']?.toString() ?? "No description provided.";
-        
         return DraggableScrollableSheet(
           initialChildSize: 0.4,
           maxChildSize: 0.9,
@@ -208,38 +504,54 @@ class _CalendarEventsViewState extends State<CalendarEventsView> {
                       height: 4,
                       margin: const EdgeInsets.only(bottom: 20),
                       decoration: BoxDecoration(
-                        color: Colors.grey[300],
+                        color: scheme.outlineVariant,
                         borderRadius: BorderRadius.circular(2),
                       ),
                     ),
                   ),
                   Text(
-                    event['summary'] ?? 'Untitled Event',
-                    style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+                    (event['summary'] as String?) ??
+                        strings['calendar.untitled'],
+                    style: Theme.of(context)
+                        .textTheme
+                        .titleLarge
+                        ?.copyWith(fontWeight: FontWeight.bold),
                   ),
                   const SizedBox(height: 8),
                   Text(
                     timeStr,
-                    style: TextStyle(color: Theme.of(context).primaryColor, fontWeight: FontWeight.w500),
+                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                          color: scheme.primary,
+                          fontWeight: FontWeight.w500,
+                        ),
                   ),
                   if (event['location'] != null) ...[
                     const SizedBox(height: 4),
                     Text(
-                      event['location'],
-                      style: TextStyle(color: Colors.grey[600]),
+                      '${event['location']}',
+                      style: Theme.of(context)
+                          .textTheme
+                          .bodyMedium
+                          ?.copyWith(color: scheme.onSurfaceVariant),
                     ),
                   ],
                   const Divider(height: 32),
-                  const Text(
-                    "Description",
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  Text(
+                    strings['calendar.description'],
+                    style: Theme.of(context)
+                        .textTheme
+                        .titleSmall
+                        ?.copyWith(fontWeight: FontWeight.bold),
                   ),
                   const SizedBox(height: 8),
                   Text(
                     description,
-                    style: const TextStyle(fontSize: 15, height: 1.5),
+                    style: Theme.of(context)
+                        .textTheme
+                        .bodyMedium
+                        ?.copyWith(height: 1.5),
                   ),
-                  const SizedBox(height: 40), // Bottom padding
+                  const SizedBox(height: 40),
                 ],
               ),
             );
@@ -251,102 +563,192 @@ class _CalendarEventsViewState extends State<CalendarEventsView> {
 
   @override
   Widget build(BuildContext context) {
-    return FutureBuilder<List<dynamic>>(
-      future: _eventsFuture,
-      builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
-          return const Center(child: CircularProgressIndicator());
-        } else if (snapshot.hasError) {
-          return const Center(child: Text('Error loading calendar'));
-        } else if (!snapshot.hasData || snapshot.data!.isEmpty) {
-          return const Center(child: Text('No events found.'));
-        }
+    final events = _events;
+    final hasContent = events != null && events.isNotEmpty;
 
-        final events = snapshot.data!;
-        
-        return ScrollablePositionedList.builder(
-          itemScrollController: itemScrollController,
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-          itemCount: events.length,
-          itemBuilder: (context, index) {
-            final event = events[index];
-            final DateTime currentDisplayDate = event['displayDate'];
-            bool showHeader = index == 0 || !_isSameDay(currentDisplayDate, events[index - 1]['displayDate']);
+    // Every non-content state is rendered inside a scrollable so that
+    // pull-to-refresh keeps working from the loading/empty/error screens.
+    Widget content;
+    if (hasContent) {
+      content = ScrollablePositionedList.builder(
+        itemScrollController: _scrollController,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        itemCount: events.length,
+        itemBuilder: (context, index) =>
+            _buildEventTile(context, events, index),
+      );
+    } else if (_error) {
+      content = ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        children: [
+          const SizedBox(height: 80),
+          ErrorStatusView(
+            title: AppStrings.of(context)['calendar.errorTitle'],
+            message: AppStrings.of(context)['calendar.errorBody'],
+            onRetry: () => _load(force: true),
+          ),
+        ],
+      );
+    } else if (_loading) {
+      content = ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        children: [
+          const SizedBox(height: 120),
+          LoadingStatusView(
+            label: AppStrings.of(context)['calendar.loading'],
+          ),
+        ],
+      );
+    } else {
+      final emptyStrings = AppStrings.of(context);
+      content = ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        children: [
+          const SizedBox(height: 80),
+          EmptyStatusView(
+            icon: Icons.event_available,
+            title: emptyStrings['calendar.emptyTitle'],
+            message: emptyStrings['calendar.emptyBody'],
+          ),
+        ],
+      );
+    }
 
-            final title = event['summary'] ?? 'Untitled Event';
-            final location = event['location'];
-            
-            String timeStr = "All Day";
-            if (event['start']?['dateTime'] != null) {
-              final dt = DateTime.parse(event['start']['dateTime']).toLocal();
-              final ampm = dt.hour >= 12 ? 'PM' : 'AM';
-              final hour = dt.hour > 12 ? dt.hour - 12 : (dt.hour == 0 ? 12 : dt.hour);
-              timeStr = "$hour:${dt.minute.toString().padLeft(2, '0')} $ampm";
-            }
-
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (showHeader) ...[
-                  Padding(
-                    padding: const EdgeInsets.only(top: 20, bottom: 10),
-                    child: Text(
-                      _getDayName(currentDisplayDate),
-                      style: TextStyle(
-                        fontSize: 15,
-                        letterSpacing: 1.2,
-                      ),
-                    ),
-                  ),
-                ],
-                Card(
-                  elevation: 0,
-                  margin: const EdgeInsets.only(bottom: 8),
-                  shape: RoundedRectangleBorder(
-                    side: BorderSide(color: Colors.grey.withOpacity(0.2)),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: ListTile(
-                    onTap: () => _showEventDetails(context, event, timeStr),
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                    title: Text(
-                      title,
-                      style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
-                    ),
-                    subtitle: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const SizedBox(height: 4),
-                        Row(
-                          children: [
-                            const Icon(Icons.schedule, size: 14, color: Colors.grey),
-                            const SizedBox(width: 4),
-                            Text(timeStr, style: const TextStyle(fontSize: 13)),
-                          ],
-                        ),
-                        if (location != null && location.toString().isNotEmpty) ...[
-                          const SizedBox(height: 2),
-                          Row(
-                            children: [
-                              const Icon(Icons.place_outlined, size: 14, color: Colors.grey),
-                              const SizedBox(width: 4),
-                              Expanded(
-                                child: Text(location, style: const TextStyle(fontSize: 13), overflow: TextOverflow.ellipsis),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            );
-          },
-        );
-      },
+    return RefreshIndicator(
+      onRefresh: () => _load(force: true),
+      child: Column(
+        children: [
+          if (_showingSavedCopy && _cachedAt != null)
+            SavedCopyNotice(
+              label:
+                  '${AppStrings.of(context)['calendar.savedCopy']} ${shortDateLabel(_cachedAt!)}',
+            ),
+          Expanded(child: content),
+        ],
+      ),
     );
   }
+
+  Widget _buildEventTile(
+      BuildContext context, List<Map<String, dynamic>> events, int index) {
+    final scheme = Theme.of(context).colorScheme;
+    final event = events[index];
+    final displayDate = event['displayDate'] as DateTime;
+    final prevDate = index > 0
+        ? (events[index - 1])['displayDate'] as DateTime?
+        : null;
+    final showHeader = prevDate == null || !_isSameDay(displayDate, prevDate);
+
+    final strings = AppStrings.of(context);
+    final title = (event['summary'] as String?) ?? strings['calendar.untitled'];
+    final location = event['location']?.toString();
+    final timeStr = _formatTime(event, strings);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (showHeader)
+          Padding(
+            padding: const EdgeInsets.only(top: 20, bottom: 10),
+            child: Text(
+              _dayLabel(displayDate, AppStrings.of(context)),
+              style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                    letterSpacing: 1.2,
+                    color: scheme.onSurfaceVariant,
+                  ),
+            ),
+          ),
+        Card(
+          elevation: 0,
+          margin: const EdgeInsets.only(bottom: 8),
+          color: scheme.surfaceContainerLow,
+          shape: RoundedRectangleBorder(
+            side: BorderSide(color: scheme.outlineVariant),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: ListTile(
+            onTap: () => _showEventDetails(context, event, timeStr),
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            title: Text(
+              title,
+              style: Theme.of(context)
+                  .textTheme
+                  .titleSmall
+                  ?.copyWith(fontWeight: FontWeight.w600),
+            ),
+            subtitle: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const SizedBox(height: 4),
+                Row(
+                  children: [
+                    Icon(Icons.schedule, size: 14, color: scheme.onSurfaceVariant),
+                    const SizedBox(width: 4),
+                    Text(
+                      timeStr,
+                      style: Theme.of(context)
+                          .textTheme
+                          .bodySmall
+                          ?.copyWith(color: scheme.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+                if (location != null && location.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Row(
+                    children: [
+                      Icon(Icons.place_outlined,
+                          size: 14, color: scheme.onSurfaceVariant),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Text(
+                          location,
+                          style: Theme.of(context)
+                              .textTheme
+                              .bodySmall
+                              ?.copyWith(color: scheme.onSurfaceVariant),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// A parsed `DTSTART`/`DTEND` value plus whether it carried a time.
+class _IcsDate {
+  const _IcsDate(this.value, this.hasTime);
+
+  final DateTime value;
+
+  /// False for an all-day value like `20260928`.
+  final bool hasTime;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _IcsDate && other.value == value && other.hasTime == hasTime;
+
+  @override
+  int get hashCode => Object.hash(value, hasTime);
+}
+
+/// One `VEVENT` as it comes off the feed.
+///
+/// [values] holds plain text properties, [dates] keeps `DTSTART`/`DTEND` with
+/// their parameters intact so a `TZID` is not lost, and [multiDates] collects
+/// `RDATE`/`EXDATE` occurrences.
+class _IcsEvent {
+  final Map<String, String> values = <String, String>{};
+  final Map<String, String> dates = <String, String>{};
+  final Map<String, List<String>> multiDates = <String, List<String>>{};
 }
 
 class CalendarsPage extends StatefulWidget {
@@ -358,46 +760,26 @@ class CalendarsPage extends StatefulWidget {
 
 class _CalendarsPageState extends State<CalendarsPage> {
   int selectedIndex = 0;
-  late PageController _carouselController;
 
-  // 2. Add the School Lunches to your list
-  final List<WebPageInfo> calendars = const [
-    WebPageInfo(
-      'School Calendar', 
-      'https://www.googleapis.com/calendar/v3/calendars/westviewwolverines@gmail.com/events?key=AIzaSyDeFW5b_wnH-uDLG-RjPsTX6P2iOZHwGBo',
-      isApi: true,
+  static const List<CalendarTab> _calendars = [
+    CalendarTab(
+      'calendar.tabSchool',
+      'https://calendar.google.com/calendar/ical/westviewwolverines%40gmail.com'
+      '/public/basic.ics',
     ),
-    WebPageInfo(
-      'Athletics', 
-      'https://www.googleapis.com/calendar/v3/calendars/c_bdlim8dben51vvr6p2omiguh1k@group.calendar.google.com/events?key=AIzaSyDeFW5b_wnH-uDLG-RjPsTX6P2iOZHwGBo', 
-      isApi: true,
+    CalendarTab(
+      'calendar.tabAthletics',
+      'https://westview.powayusd.com/apps/events/ical?id=1',
     ),
-    WebPageInfo(
-      'School Lunches', 
-      '', 
-      isApi: true,
+    CalendarTab(
+      'calendar.tabLunch',
+      '',
       type: CalendarType.schoolLunch,
     ),
   ];
 
-  @override
-  void initState() {
-    super.initState();
-    _carouselController = PageController(viewportFraction: 0.7);
-  }
-
-  @override
-  void dispose() {
-    _carouselController.dispose();
-    super.dispose();
-  }
-
   void _onItemTapped(int index) {
-    _carouselController.animateToPage(
-      index,
-      duration: const Duration(milliseconds: 150),
-      curve: Curves.easeInOutCubic,
-    );
+    setState(() => selectedIndex = index);
   }
 
   @override
@@ -405,65 +787,38 @@ class _CalendarsPageState extends State<CalendarsPage> {
     return SafeArea(
       child: Column(
         children: [
-          SizedBox(
-            height: 90,
-            child: PageView.builder(
-              controller: _carouselController,
-              itemCount: calendars.length,
-              onPageChanged: (index) => setState(() => selectedIndex = index),
+          Row(
+            children: [
+              Expanded(
+                child: SectionSelector(
+                  labels: [
+                    for (final tab in _calendars)
+                      AppStrings.of(context)[tab.titleKey],
+                  ],
+                  selectedIndex: selectedIndex,
+                  onSelected: _onItemTapped,
+                ),
+              ),
+              // Help is reachable from every tab, not just the home screen.
+              const HelpIconButton(),
+              const SizedBox(width: 4),
+            ],
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: LazyIndexedStack(
+              index: selectedIndex,
+              itemCount: _calendars.length,
               itemBuilder: (context, index) {
-                bool isSelected = selectedIndex == index;
-                
-                return GestureDetector(
-                  onTap: () => _onItemTapped(index),
-                  child: AnimatedContainer(
-                    duration: const Duration(milliseconds: 300),
-                    margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
-                    decoration: BoxDecoration(
-                      color: isSelected 
-                          ? Theme.of(context).appBarTheme.backgroundColor 
-                          : Theme.of(context).appBarTheme.foregroundColor,
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(
-                        color: isSelected 
-                            ? Colors.transparent 
-                            : Colors.grey.withOpacity(0.3),
-                        width: 2,
-                      ),
-                      boxShadow: isSelected 
-                          ? [BoxShadow(
-                              color: Theme.of(context).primaryColor.withOpacity(0.3), 
-                              blurRadius: 8, 
-                              offset: const Offset(0, 4)
-                            )] 
-                          : [],
-                    ),
-                    child: Center(
-                      child: Text(
-                        calendars[index].title,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: isSelected ? Colors.white : Colors.black87,
-                          fontSize: isSelected ? 16 : 14,
-                        ),
-                      ),
-                    ),
-                  ),
-                );
+                final tab = _calendars[index];
+                return tab.type == CalendarType.schoolLunch
+                    ? const SchoolLunchView()
+                    : CalendarEventsView(
+                        key: ValueKey(tab.url),
+                        feedUrl: tab.url,
+                      );
               },
             ),
-          ),
-          
-          const Divider(height: 1),
-
-          // 3. Conditionally render the correct view
-          Expanded(
-            child: calendars[selectedIndex].type == CalendarType.schoolLunch
-                ? const SchoolLunchView()
-                : CalendarEventsView(
-                    key: ValueKey(calendars[selectedIndex].webPageURL), 
-                    apiUrl: calendars[selectedIndex].webPageURL,
-                  ),
           ),
         ],
       ),

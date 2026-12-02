@@ -1,78 +1,16 @@
 import 'package:flutter/material.dart';
-import 'package:webview_flutter/webview_flutter.dart';
 
-class WebPageInfo {
-  final String title;
-  final String webPageURL;
-  const WebPageInfo(this.title, this.webPageURL);
-}
+import 'l10n/strings.dart';
+import 'support.dart';
+import 'web_page.dart';
+import 'widgets/section_selector.dart';
 
-class WebPage extends StatefulWidget {
-  const WebPage({super.key, required this.webPage});
-  final WebPageInfo webPage;
-
-  @override
-  State<WebPage> createState() => _WebPageState();
-}
-
-class _WebPageState extends State<WebPage> {
-  late final WebViewController controller;
-  int loadingPercentage = 0; 
-
-  @override
-  void initState() {
-    super.initState();
-    controller = WebViewController()
-      ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..setNavigationDelegate(
-        NavigationDelegate(
-          onPageStarted: (url) {
-            setState(() {
-              loadingPercentage = 0;
-            });
-          },
-          onProgress: (progress) {
-            setState(() {
-              loadingPercentage = progress;
-            });
-          },
-          onPageFinished: (url) {
-            setState(() {
-              loadingPercentage = 100;
-            });
-          },
-        ),
-      )
-      ..loadRequest(Uri.parse(widget.webPage.webPageURL));
-  }
-
-  @override
-  void didUpdateWidget(WebPage oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.webPage.webPageURL != widget.webPage.webPageURL) {
-      setState(() {
-        loadingPercentage = 0;
-      });
-      controller.loadRequest(Uri.parse(widget.webPage.webPageURL));
-    }
-  }
-
-
-  @override
-  Widget build(BuildContext context) {
-    return Stack(
-      children: [
-        WebViewWidget(controller: controller),
-        if (loadingPercentage < 100)
-          Container(
-            color: Theme.of(context).scaffoldBackgroundColor,
-            child: const Center(child: CircularProgressIndicator()),
-          ),
-      ],
-    );
-  }
-}
-
+/// The newsletters tab: the weekly newsletter and the counseling newsletters,
+/// each in an embedded WebView.
+///
+/// Each newsletter keeps its own WebView alive (lazy IndexedStack) so content
+/// loaded once stays on screen when switching sections — and keeps rendering
+/// even when the network drops mid-session.
 class NewsletterPage extends StatefulWidget {
   const NewsletterPage({super.key});
 
@@ -82,96 +20,85 @@ class NewsletterPage extends StatefulWidget {
 
 class _NewsletterPageState extends State<NewsletterPage> {
   int selectedIndex = 0;
-  late PageController _carouselController;
-  
 
-  final List<WebPageInfo> newsletters = const [
-    WebPageInfo('Weekly Newsletter', 'https://www.canva.com/design/DAHAfg0kzy4/j0rtuhnsLlGu4XMtz5mqRA/view?utm_content=DAHAfg0kzy4&utm_campaign=designshare&utm_medium=link2&utm_source=uniquelinks&utlId=hf1baa97a03'),
-    WebPageInfo('Counseling Newsletters', 'https://westview.powayusd.com/apps/pages/newsletters'),
-    WebPageInfo('Den Announcements', 'https://docs.google.com/presentation/d/1Q6zH31VmOOnrPJMprtT6IL9rH8tEMmlKyBovYB0Ukq4/edit'),
+  static const List<_Newsletter> _newsletters = [
+    _Newsletter(
+      'newsletter.weekly',
+      'https://www.canva.com/design/DAHAfg0kzy4/I_JhwzEhBL8HMWSlQmZH3g/view'
+      '?utm_content=DAHAfg0kzy4&utm_campaign=designshare&utm_medium=link2'
+      '&utm_source=uniquelinks&utlId=he2477552fc',
+    ),
+    _Newsletter(
+      'newsletter.counseling',
+      'https://westview.powayusd.com/apps/pages/newsletters',
+    ),
   ];
 
-  @override
-  void initState() {
-    super.initState();
-    _carouselController = PageController(viewportFraction: 0.7);
-  }
-
-  @override
-  void dispose() {
-    _carouselController.dispose();
-    super.dispose();
-  }
+  /// One key per newsletter so the header refresh button can reach the
+  /// currently visible WebView.
+  final List<GlobalKey<WebPageViewState>> _webKeys = [
+    for (var i = 0; i < _newsletters.length; i++) GlobalKey<WebPageViewState>(),
+  ];
 
   void _onItemTapped(int index) {
-    _carouselController.animateToPage(
-      index,
-      duration: const Duration(milliseconds: 150),
-      curve: Curves.easeInOutCubic,
-    );
+    setState(() => selectedIndex = index);
+  }
+
+  void _refreshCurrent() {
+    _webKeys[selectedIndex].currentState?.reload();
   }
 
   @override
   Widget build(BuildContext context) {
+    final strings = AppStrings.of(context);
     return SafeArea(
       child: Column(
         children: [
-          SizedBox(
-            height: 90,
-            child: PageView.builder(
-              controller: _carouselController,
-              itemCount: newsletters.length,
-              onPageChanged: (index) => setState(() => selectedIndex = index),
-              itemBuilder: (context, index) {
-                bool isSelected = selectedIndex == index;
-                
-                return GestureDetector(
-                    onTap: () => _onItemTapped(index),
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 300),
-                      margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
-                      decoration: BoxDecoration(
-                        color: isSelected 
-                            ? Theme.of(context).appBarTheme.backgroundColor 
-                            : Theme.of(context).appBarTheme.foregroundColor,
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(
-                          color: isSelected 
-                              ? Colors.transparent 
-                              : Colors.grey.withOpacity(0.3),
-                          width: 2,
-                        ),
-                        boxShadow: isSelected 
-                            ? [BoxShadow(
-                                color: Theme.of(context).primaryColor.withOpacity(0.3), 
-                                blurRadius: 8, 
-                                offset: const Offset(0, 4)
-                              )] 
-                            : [],
-                      ),
-                      child: Center(
-                        child: Text(
-                          newsletters[index].title,
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            color: isSelected ? Colors.white : Colors.black87,
-                            fontSize: isSelected ? 16 : 14,
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-              },
-            ),
+          Row(
+            children: [
+              Expanded(
+                child: SectionSelector(
+                  labels: [
+                    for (final n in _newsletters) strings[n.titleKey],
+                  ],
+                  selectedIndex: selectedIndex,
+                  onSelected: _onItemTapped,
+                ),
+              ),
+              // WebViews don't participate in Flutter's pull-to-refresh, so
+              // this tab (and Publications) gets an explicit refresh button.
+              // The tooltip doubles as the screen-reader label.
+              IconButton.filledTonal(
+                tooltip: strings['common.refresh'],
+                onPressed: _refreshCurrent,
+                icon: const Icon(Icons.refresh),
+              ),
+              // Help is reachable from every tab, not just the home screen.
+              const HelpIconButton(),
+              const SizedBox(width: 4),
+            ],
           ),
-          
-          const Divider(height: 1), 
-
+          const Divider(height: 1),
           Expanded(
-            child: WebPage(webPage: newsletters[selectedIndex]),
+            child: LazyIndexedStack(
+              index: selectedIndex,
+              itemCount: _newsletters.length,
+              itemBuilder: (context, index) => WebPageView(
+                key: _webKeys[index],
+                url: _newsletters[index].url,
+              ),
+            ),
           ),
         ],
       ),
     );
   }
+}
+
+class _Newsletter {
+  const _Newsletter(this.titleKey, this.url);
+
+  /// Key in `strings.dart` for the translated tab label.
+  final String titleKey;
+  final String url;
 }
