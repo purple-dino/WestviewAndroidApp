@@ -1,6 +1,6 @@
-# Westview HS (WVAA)
+# Westview HS
 
-I built WVAA as an Android-first Flutter app for students at Westview High School (Poway Unified School District) so I wouldn't have to jump between separate tabs and links just to check the bell schedule, calendars, newsletters, student publications, and the daily lunch menu. Alongside the in-app schedule, it also runs an ongoing countdown notification and a home-screen widget that track the current period and how much time is left.
+I built Westview App as an Android-first Flutter app for students at Westview High School (Poway Unified School District) so I wouldn't have to jump between separate tabs and links just to check the bell schedule, calendars, newsletters, student publications, and the daily lunch menu. Alongside the in-app schedule, it also runs an ongoing countdown notification and a home-screen widget that track the current period and how much time is left.
 
 > **This is not a Poway Unified app.** I built this independently as a student project, so it isn't sponsored or endorsed by Poway Unified School District or Westview High School, and nothing inside the app should be treated as an official school statement. See [Student safety](#student-safety) and [`docs/SAFETY.md`](docs/SAFETY.md) for the full details.
 
@@ -15,21 +15,16 @@ I built WVAA as an Android-first Flutter app for students at Westview High Schoo
 - **Home-screen widget:** The "Current Period" widget shows your active class, a live countdown, and what period comes next. Because `Chronometer` ticks inside the launcher process and `AlarmManager` only wakes the app at period transitions, the timer stays accurate without draining battery.
 - **Calendars and lunch menu:** The school calendar and Athletics calendar, alongside the daily school lunch menu and nutrition facts. The school calendar is read from its public Google Calendar `.ics` address and the Athletics tab from the district's own athletics feed, so the app needs no API key at all.
 - **Newsletters:** The weekly newsletter and the counseling newsletters, each loaded inside an in-app WebView.
-- **Publications:** The Westview Nexus student newspaper and the Westview Newscast. The Newscast is a list of episodes read from the channel's public upload feed and drawn with normal app widgets, so there is no YouTube search box, home page, or recommendation rail anywhere inside the app. Tapping an episode plays that one video, and leaving the app mid-video switches to Android picture-in-picture instead of cutting playback off.
+- **Publications:** The Westview Nexus student newspaper and the Westview Newscast. The Newscast is a list of episodes read from the channel's public upload feed and drawn with normal app widgets, so there is no YouTube elements, just the videos.
 - **Light and dark themes:** Material 3 light and dark palettes built from Westview's gold and brass colors, following your phone's system theme while keeping every text and surface pair above WCAG AA contrast minimums.
 - **Offline fallbacks for bad campus Wi-Fi:** Campus Wi-Fi drops pretty often in certain buildings, so calendars, lunch menus, and special schedules save their last good response on the device and show a "saved copy" banner when a refresh fails. Newsletter and publication WebViews also keep an already-loaded page on screen rather than replacing it with an error screen mid-session.
 - **Manual refresh everywhere:** Pull-to-refresh on calendars and lunch menus, a refresh button in the header on newsletters and publications, and retry buttons whenever an initial load fails.
 - **Languages and accessibility:** Full app translations in English, Spanish, Simplified Chinese, Filipino, and French, including all crisis and safety text. Controls carry explicit screen-reader labels (for example, the 911 button announces as "9 1 1"), tap targets are at least 48dp (56dp on the 911 button), text scales up to 200% without clipping, status never relies on color alone, notifications stay silent, and every crisis line includes a text or chat option alongside calling. See [`docs/ACCESSIBILITY.md`](docs/ACCESSIBILITY.md).
 - **No analytics at all:** Nothing about how you use the app leaves your phone. There are no analytics or crash SDKs, no tracking IDs, and no reporting endpoint in the code, so there is nothing to opt out of. See [Privacy](#privacy).
-- **Quick exit and app-switcher privacy:** Holding down any Help button sends the app straight to the background, and Android's app switcher blanks out the app preview by default so nobody looking over your shoulder can see what tab you had open.
-
-## Why It Uses Plain Material 3
-
-Since Android is the only platform I actively support, I used Material 3 components across the whole app (`NavigationBar`, `SegmentedButton`, Material switches, and bottom sheets) rather than trying to maintain separate adaptive widgets for iOS. The one exception is in `lib/publications.dart`, where I kept a small WebKit check for inline video playback so the iOS build still compiles cleanly.
 
 ## Privacy
 
-There is no telemetry in this app. It has no analytics SDK, no crash reporter, no advertising ID, and no reporting endpoint, so nothing you do in WVAA is counted, logged, or uploaded. Earlier builds carried opt-in usage and crash reporting code that posted to `studycs.org`; nothing was receiving those batches, so I deleted the code rather than leave a switch that implied data was being collected.
+There is no telemetry in this app. It has no analytics SDK, no crash reporter, no advertising ID, and no reporting endpoint, so nothing is counted, logged, or uploaded. Earlier builds carried opt-in usage and crash reporting code that posted to `studycs.org`; nothing was receiving those batches, so I deleted the code rather than leave a switch that implied data was being collected.
 
 That means the app never learns your name, student ID, accounts, contacts, location, or which tabs you open. It asks for internet access only to download content: the two Google Calendar feeds run by the school, the lunch menus from `menus.healthepro.com`, and the special-schedule files on `studycs.org`. Each request asks for public data and never includes anything you typed.
 
@@ -39,9 +34,7 @@ Everything the app saves stays on your phone too:
 - Class names, teacher names, and room numbers live in local settings so the schedule, notification, and widget can display them.
 - You can clear the cached content anytime from **Settings > Saved content**, and reset your class details from **Settings > My classes**.
 
-The newsletters and publications tabs load Westview's own pages in a WebView, so whatever those pages do is up to the school groups that publish them, not to WVAA. And the Get help tab hands calls, texts, and emails to your phone's own apps, so those go through your carrier and the service you contacted.
-
-Because there is no tracking left in the app, Android's Data Safety section for a WVAA listing is straightforward: no data collected, no data shared.
+The newsletters and publications tabs load Westview's own pages in a WebView, so whatever those pages do is up to the school groups that publish them. And the Get help tab hands calls, texts, and emails to your phone's own apps, so those go through your carrier and the service you contacted.
 
 ## Student safety
 
@@ -178,14 +171,6 @@ Tapping the gear button in the bottom-right corner of the Schedule tab opens Set
 
 Changes save right away and sync immediately to the schedule tab, notification, and widget.
 
-## Lock-screen notifications
-
-I set up the live countdown as a silent, ongoing notification on a channel with `IMPORTANCE_LOW` and `VISIBILITY_SECRET`. Because the channel visibility is `SECRET`, Android hides the notification on a locked screen instead of putting your period, teacher, or room number where anyone nearby could see it; those details only appear once you unlock your phone. I also attached a stripped-down public version that only shows the period name, so even if someone loosens the lock-screen setting in Android's system settings, teacher and room info still won't show up on a locked screen. Tapping the notification opens the app normally after unlock, since `MainActivity` sets `showWhenLocked="false"` and doesn't carry `USE_FULL_SCREEN_INTENT`.
-
-On Android 13 and newer, the app asks for `POST_NOTIFICATIONS` on first launch if live activities are enabled. If you deny that permission, everything else keeps working normally, including the schedule tab, the home-screen widget, and Get help.
-
-If you'd rather hide your teacher or room number everywhere, even when your phone is unlocked, turning off **Show teacher** or **Show room number** in Settings removes them from the schedule list, notification, and widget at the same time.
-
 ## Building
 
 ### Local APK (for sideloading)
@@ -196,18 +181,6 @@ flutter build apk --release
 ```
 
 This writes `build/app/outputs/flutter-apk/app-release.apk`. Without Play signing configured (below) it is signed with the debug keystore so you can install it directly on an Android phone.
-
-### Google Play signing
-
-Release builds use a real upload keystore when one is configured, and fall back to the debug keystore otherwise (`android/app/build.gradle.kts`). To configure it:
-
-1. Generate an upload keystore once: `./tools/generate_upload_keystore.sh` (creates `android/app/upload-keystore.jks`). Back it up — losing it means requesting an upload-key reset from Play Console.
-2. Locally, copy `android/key.properties.example` to `android/key.properties` and fill in the passwords/alias (`android/key.properties` and `*.jks` are gitignored — never commit them).
-3. In CI, add the four GitHub Secrets (`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEYSTORE_ALIAS`, `KEYSTORE_KEY_PASSWORD`) — see [`docs/PLAY_RELEASE.md`](docs/PLAY_RELEASE.md) for the full Play Console checklist (listing, Data Safety, exact-alarm declaration, school permission, closed testing).
-
-```sh
-flutter build appbundle --release   # Play Store upload (AAB)
-```
 
 ### GitHub Actions
 
